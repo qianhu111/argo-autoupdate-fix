@@ -140,7 +140,10 @@ curl 版（同样零残留）：
 - 改动前按时间戳备份到 `/etc/init.d/sing-box.bak.b.XXXX`
 - 改写后**断言**目标态真的落地（supervisor 行存在、`command_background` 已消失、`stop()`/`reload()` 已删除），任一不满足就自动还原并退出
 - `sh -n` 语法校验，失败自动还原
-- `zap` 清僵死状态 + 删残留 pidfile 后再启动
+- **先停服务再清进程**：顺序是 `rc-service stop` → `zap` → 杀残留 → 等它真的退出 → `start`。原因有两个，都是实测踩出来的：
+  - 若 supervisor 已在运行，直接杀子进程会被 5 秒内 respawn，形成「杀→复活→杀」死循环
+  - 旧进程不退干净时，新实例抢不到 `cache.db` 锁，会 `FATAL start service: initialize cache-file: timeout` 反复失败
+- 杀进程用 `/proc/<pid>/exe` 精确匹配 `/etc/sing-box/sing-box`，不碰同目录的 `sing-box-socks5`，也不会误伤执行脚本的 shell
 - 验收看端口 `:31501` 是否监听（sing-box 主服务没有 tunnel 注册日志，不能用 argo 那套判据）
 
 **singbox-restore.sh** 会扫描 `sing-box.bak*` 并标注状态（supervise 态 / 原始态），还原前把当前状态另存 `.bak.pre-restore.XXXX`。
@@ -160,7 +163,7 @@ curl 版（同样零残留）：
 - 重启期间服务会短暂断连几秒，属正常现象。
 - **不要重新运行 `bash sing-box.sh` 或 `sb -d` 等改参数操作**：这些会重写 `/etc/init.d/argo` 和 `/etc/init.d/sing-box`，把补丁冲掉。若重写过，重新执行对应脚本即可补回。
 - 验证 Argo 修复：过几小时看 `argo.log`，方案 A 不再出现 `has been updated`；方案 B 出现后几秒内会重新 `Registered tunnel connection`。
-- 验证 sing-box 修复：`rc-service sing-box status` 为 started，且 `ps aux | grep '[s]ing-box run'` 有进程；可手动 `kill` 该进程，5 秒后应自动重生（这就是 respawn 生效的证据）。
+- 验证 sing-box 修复：`rc-service sing-box status` 为 started，且 `ps aux | grep '[s]ing-box run'` 有进程；可手动 `kill -9 <pid>` 该进程，约 5~6 秒后应自动重生（这就是 respawn 生效的证据，本项目已实测：kill 后第 6 秒新 pid 拉起、端口恢复）。
 - 用 `curl -O` / `wget -O` 下载到本地的脚本文件是真实落盘的，用完可自行删除。
 
 # 文件清单

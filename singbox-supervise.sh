@@ -84,8 +84,43 @@ echo "[OK] 目标状态："
 grep -E '^(command_args|supervisor|respawn|command_background)' "$SVC" || true
 
 echo ""
-echo "==> 清理僵死状态并启动"
+echo "==> 清理旧进程与僵死状态"
+# 顺序很重要：先停服务（连 supervise-daemon 一起停），否则 supervisor 会在
+# 我们杀子进程后立刻 respawn，形成「杀→复活→杀」死循环。
+rc-service sing-box stop 2>/dev/null || true
 rc-service sing-box zap 2>/dev/null || true
+
+# 只杀 /etc/sing-box/sing-box 本体，不碰 sing-box-socks5（那是另一个二进制）
+# 用 /proc 精确匹配 exe + cmdline，避免 pkill -f 误伤执行脚本的 shell
+for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    [ "$(readlink /proc/$p/exe 2>/dev/null)" = "/etc/sing-box/sing-box" ] || continue
+    if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q ' run '; then
+        echo "  killing stale pid $p"
+        kill "$p" 2>/dev/null || true
+    fi
+done
+# 等它真正退出，否则新实例抢不到 cache.db 锁，会 FATAL initialize cache-file: timeout
+i=0
+still=no
+while [ "$i" -lt 15 ]; do
+    still=no
+    for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+        [ "$(readlink /proc/$p/exe 2>/dev/null)" = "/etc/sing-box/sing-box" ] || continue
+        tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q ' run ' && still=yes
+    done
+    [ "$still" = "no" ] && break
+    i=$((i + 1)); sleep 1
+done
+if [ "$still" = "no" ]; then
+    echo "[OK] 旧进程已退出"
+else
+    echo "[!] 旧进程仍在，尝试 SIGKILL"
+    for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+        [ "$(readlink /proc/$p/exe 2>/dev/null)" = "/etc/sing-box/sing-box" ] || continue
+        tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q ' run ' && kill -9 "$p" 2>/dev/null || true
+    done
+    sleep 2
+fi
 rm -f /var/run/sing-box.pid
 rc-service sing-box start
 
