@@ -1,6 +1,15 @@
 # argo-autoupdate-fix
 
-修复 fscarmen sing-box 脚本部署的 Argo 隧道在 Alpine/openrc 环境下「过一段时间自动关闭、且开启失败」的问题。提供两套修复方案和一个备份回滚工具。
+修复 fscarmen sing-box 一键脚本在 **Alpine/openrc** 环境下的两类「服务停了就再也起不来」问题：
+
+1. **Argo 隧道自动关闭**：cloudflared 自动更新退出后，openrc 不拉起（`argo` 服务）。
+2. **sing-box 主服务崩溃后卡死**：进程被 OOM 杀掉或异常退出后，openrc 不 respawn，`start` 报 "already been started"、`status` 报 "crashed"（`sing-box` 服务）。
+
+两类问题根因不同、改的服务文件也不同，脚本分开提供，别混用。
+
+---
+
+# 一、Argo 隧道自动关闭
 
 ## 问题现象
 
@@ -78,13 +87,92 @@ curl 版（同样零残留）：
 
 备份后缀区分：`argo.bak.XXXX` 是 A 脚本留的，`argo.bak.b.XXXX` 是 B 脚本留的，`argo.bak.pre-restore.XXXX` 是回滚前自动存的当前状态。顶层脚本每次跑都会各自备份，随便折腾都能退回来。
 
-## 注意事项
+---
 
-- 重启期间隧道会短暂断连几秒，属正常现象。
-- **不要重新运行 `bash sing-box.sh` 或 `sb -d` 等改参数操作**：这些会重写 `/etc/init.d/argo`，把补丁冲掉。若重写过，重新执行对应脚本即可补回。
-- 验证是否彻底修复：过几小时查看日志，方案 A 不再出现 `has been updated`；方案 B 出现 `has been updated` 后几秒内会重新 `Registered tunnel connection`，均属正常。
+# 二、sing-box 主服务崩溃后卡死
+
+## 问题现象
+
+同样是 fscarmen 脚本部署，Argo 隧道正常，但**代理节点全挂**：
+
+    rc-service sing-box status
+     * status: crashed
+
+    rc-service sing-box start
+     * WARNING: sing-box has already been started
+
+`start` 说已经启动、`status` 说已崩溃，永远起不来。手动 `/etc/sing-box/sing-box run -C /etc/sing-box/conf` 却能正常跑。
+
+## 根本原因
+
+1. **进程被 OOM 杀掉**：低配 NAT VPS 的 cgroup 内存上限常见 128MB，sing-box + cloudflared + nginx + socks5 挤在一起，`/sys/fs/cgroup/memory.events` 里能看到 `oom_kill 1`。
+2. **openrc 不 respawn**：`/etc/init.d/sing-box` 用 `command_background="yes"`，进程死了不会自动重启。
+3. **started 标记残留**：进程没了但 openrc 的 started 标记还在，于是 `start` 被拒、`status` 显示 crashed，形成死锁。
+
+> 与 Argo 那类问题的区别：这里的进程不是自己 exit 11，而是被内核杀掉；改的服务文件是 `/etc/init.d/sing-box`，不是 `argo`。
+
+## 方案：supervise-daemon 保活
+
+把 `command_background="yes"` 换成 `supervisor="supervise-daemon"` + `respawn_delay=5` + `respawn_max=0`，进程被杀后 5 秒内自动拉起。
+
+**关键差异**：`sing-box` 的 init 脚本自带 `stop()` 和 `reload()` 两个自定义函数，它们用 `start-stop-daemon` 手动操作 pidfile，会绕过 supervisor 导致状态错乱。脚本会把这两个函数整块删掉，交给 openrc 默认流程接管；同时保留 `start_pre`（启动 nginx）和 `stop_post`（停止 nginx）。
+
+| | singbox-supervise.sh |
+|---|---|
+| 改动文件 | `/etc/init.d/sing-box` |
+| 改动 | 删 `command_background`、删自定义 `stop()`/`reload()`、加 supervisor 三件套 |
+| 效果 | 进程被 OOM/崩溃后 5 秒内自动拉起 |
+| 验收 | 轮询 `:31501` 端口是否监听 |
+
+## 用法
+
+    # 打补丁（需 root）
+    wget -qO- https://raw.githubusercontent.com/qianhu111/argo-autoupdate-fix/main/singbox-supervise.sh | sh
+
+    # 回滚：列出备份，交互选编号
+    wget -qO- https://raw.githubusercontent.com/qianhu111/argo-autoupdate-fix/main/singbox-restore.sh | sh
+
+    # 或直接还原第 2 个备份
+    wget -qO- https://raw.githubusercontent.com/qianhu111/argo-autoupdate-fix/main/singbox-restore.sh | sh -s 2
+
+## 脚本行为
+
+- 改动前按时间戳备份到 `/etc/init.d/sing-box.bak.b.XXXX`
+- 改写后**断言**目标态真的落地（supervisor 行存在、`command_background` 已消失、`stop()`/`reload()` 已删除），任一不满足就自动还原并退出
+- `sh -n` 语法校验，失败自动还原
+- `zap` 清僵死状态 + 删残留 pidfile 后再启动
+- 验收看端口 `:31501` 是否监听（sing-box 主服务没有 tunnel 注册日志，不能用 argo 那套判据）
+
+**singbox-restore.sh** 会扫描 `sing-box.bak*` 并标注状态（supervise 态 / 原始态），还原前把当前状态另存 `.bak.pre-restore.XXXX`。
+
+## 这个补丁不解决什么
+
+它只解决「被杀后能自动起来」，**不解决内存为什么不够**。128MB 挤四个进程，流量大时仍可能反复被杀。想进一步降低复发，可以：
+
+- 给 sing-box 设 `GOMEMLIMIT`（Go 运行时软上限），减少峰值
+- 评估 `nginx` 是否必需（sing-box 的 vless-ws 反代用到就留）
+- 升级 VPS 内存规格
+
+---
+
+# 注意事项（两类通用）
+
+- 重启期间服务会短暂断连几秒，属正常现象。
+- **不要重新运行 `bash sing-box.sh` 或 `sb -d` 等改参数操作**：这些会重写 `/etc/init.d/argo` 和 `/etc/init.d/sing-box`，把补丁冲掉。若重写过，重新执行对应脚本即可补回。
+- 验证 Argo 修复：过几小时看 `argo.log`，方案 A 不再出现 `has been updated`；方案 B 出现后几秒内会重新 `Registered tunnel connection`。
+- 验证 sing-box 修复：`rc-service sing-box status` 为 started，且 `ps aux | grep '[s]ing-box run'` 有进程；可手动 `kill` 该进程，5 秒后应自动重生（这就是 respawn 生效的证据）。
 - 用 `curl -O` / `wget -O` 下载到本地的脚本文件是真实落盘的，用完可自行删除。
 
-## 适用环境
+# 文件清单
 
-Alpine Linux + openrc + fscarmen sing-box 一键脚本部署的固定（非临时）Argo 隧道。方案 B 另需 `supervise-daemon`（openrc 0.21+ 自带，Alpine 3.x 均满足）。
+| 文件 | 作用 |
+|---|---|
+| `argo-patch.sh` | Argo 方案 A：禁用 cloudflared 自动更新 |
+| `argo-supervise.sh` | Argo 方案 B：supervisor 保活 + 保留自动更新 |
+| `argo-restore.sh` | Argo 服务文件备份还原 |
+| `singbox-supervise.sh` | sing-box 主服务 supervisor 保活 |
+| `singbox-restore.sh` | sing-box 服务文件备份还原 |
+
+# 适用环境
+
+Alpine Linux + openrc + fscarmen sing-box 一键脚本部署。所有 supervise 方案另需 `supervise-daemon`（openrc 0.21+ 自带，Alpine 3.x 均满足）。
